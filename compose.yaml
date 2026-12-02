@@ -1,0 +1,14 @@
+services:
+  dashboard:
+    build: .
+    ports:
+      - "${BIND_IP:-0.0.0.0}:${PORT:-8989}:8989"
+    environment:
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:-1234}"
+      SCAN_SECONDS: "${SCAN_SECONDS:-5}"
+    volumes:
+      - "${OUTPUT_DIR:-./sample_output}:/app/output:ro"
+      - dashboard_data:/app/data
+    restart: unless-stopped
+volumes:
+  dashboard_data:

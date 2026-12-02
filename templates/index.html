@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="vi"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="csrf-token" content="{{ session.csrf }}"><title>Dashboard lịch sử vi phạm</title>
+<link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script></head>
+<body><header class="top"><div><div class="eyebrow">GIÁM SÁT NỘI BỘ</div><h1>Lịch sử vi phạm</h1></div>
+<div class="actions"><button id="settings-open" class="secondary">Cài đặt</button><button id="scan" class="secondary">Quét ngay</button><a id="export" class="button secondary" href="/api/export">Xuất Excel</a>
+<form action="/logout" method="post"><input type="hidden" name="csrf" value="{{ session.csrf }}"><button class="secondary">Đăng xuất</button></form></div></header>
+<main><div id="notice" role="status" class="notice" hidden></div>
+<div class="sync"><span class="live-dot"></span><span id="sync">Đang đọc dữ liệu…</span></div>
+<section class="metrics" aria-label="Thống kê"><article><span>Tổng bản ghi theo bộ lọc</span><strong id="total">—</strong></article>
+<article><span>Chờ xác minh</span><strong id="pending">—</strong></article>
+<article><span>Có video</span><strong id="video-count">—</strong></article>
+<article><span>Chưa có video</span><strong id="missing-count">—</strong></article></section>
+<section class="panel"><form id="filters" class="filters">
+<label>Từ ngày<input type="date" name="from"></label><label>Đến ngày<input type="date" name="to"></label>
+<label>Camera<select name="camera"><option value="">Tất cả</option></select></label>
+<label>Loại vi phạm<select name="violation"><option value="">Tất cả</option></select></label>
+<label>Trạng thái<select name="status"><option value="">Tất cả</option></select></label>
+<label>Tìm kiếm<input name="q" placeholder="Camera, loại, UUID, ghi chú"></label>
+<label class="check"><input type="checkbox" name="present" value="1"> Chỉ nguồn đang tồn tại</label>
+<div class="actions"><button type="submit">Áp dụng</button><button type="reset" class="secondary">Xóa lọc</button></div>
+</form></section>
+<section class="charts"><article class="panel"><h2>Số bản ghi theo ngày</h2><div id="daily" class="bars"></div></article>
+<article class="panel"><h2>Theo camera</h2><div id="cameras" class="bars"></div></article></section>
+<section class="panel history"><div class="section-head"><h2>Danh sách vi phạm</h2><span>Bấm một dòng để xem ảnh, video và xác minh</span></div>
+<div class="table-wrap"><table><thead><tr><th>Thời gian</th><th>Camera</th><th>Loại vi phạm</th><th>Trạng thái</th><th>Bằng chứng</th><th>Nguồn</th></tr></thead>
+<tbody id="rows"><tr><td colspan="6">Đang tải…</td></tr></tbody></table></div>
+<div class="pagination"><button id="prev" class="secondary">← Trước</button><span id="page-info"></span><button id="next" class="secondary">Sau →</button></div></section>
+<details class="panel"><summary>Thông tin nguồn dữ liệu</summary><p id="source-path"></p>
+<p>Excel và media chỉ được đọc. Trạng thái xác minh, ghi chú và lịch sử thao tác được lưu riêng trong SQLite.
+Không tự ghép video theo thời gian gần nhất; bản ghi trùng thời gian được giữ riêng.</p>
+<pre id="scan-errors"></pre></details></main>
+<dialog id="detail"><div class="dialog-head"><div><div class="eyebrow">CHI TIẾT VI PHẠM</div><h2 id="detail-title"></h2></div><button id="close" class="secondary">Đóng ✕</button></div>
+<div id="detail-body"></div></dialog><dialog id="settings-dialog">
+<div class="dialog-head"><h2>Cài đặt dashboard</h2><button id="settings-close" class="secondary" type="button">Đóng ✕</button></div>
+<form id="settings-form" class="review">
+<label>Đường dẫn nguồn trên máy chủ<input name="output_dir" required maxlength="2048" placeholder="\\172.17.108.135\pe\ttd3"></label>
+<p class="muted">Chọn thư mục gốc chứa các thư mục camera và file lịch sử. Đường dẫn được đọc trên máy chạy dashboard, không phải máy đang mở trình duyệt. Khi đổi nguồn, lịch sử xác minh cũ được giữ riêng; chọn lại nguồn cũ để xem.</p>
+<label>Tài khoản truy cập chia sẻ mạng<input name="network_username" maxlength="256" autocomplete="off" placeholder="DOMAIN\user hoặc máy-chủ\user; để trống dùng tài khoản Windows hiện tại"></label>
+<label>Mật khẩu truy cập chia sẻ mạng<input name="network_password" type="password" maxlength="1024" autocomplete="new-password" placeholder="Để trống để giữ mật khẩu đã lưu"></label>
+<label class="check"><input name="clear_network_password" type="checkbox"> Xóa mật khẩu truy cập mạng đã lưu</label>
+<p id="network-info" class="muted"></p>
+<label>Mật khẩu dashboard mới<input name="new_password" type="password" minlength="4" maxlength="256" autocomplete="new-password" placeholder="Để trống để giữ nguyên; nên dùng ít nhất 12 ký tự"></label>
+<label>Nhập lại mật khẩu dashboard mới<input name="confirm_password" type="password" maxlength="256" autocomplete="new-password"></label>
+<label>Mật khẩu dashboard hiện tại — xác nhận thay đổi<input name="current_password" type="password" required autocomplete="current-password"></label>
+<p class="muted">Mật khẩu dashboard được lưu dạng băm. Mật khẩu mạng được mã hóa trên máy chủ, không trả về trình duyệt. Đổi mật khẩu dashboard sẽ yêu cầu các phiên khác đăng nhập lại. Chỉ dùng HTTP trong LAN tin cậy; dùng HTTPS/VPN nếu cần bảo vệ dữ liệu truyền.</p>
+<p id="settings-message" role="status" class="muted"></p>
+<div class="actions"><button id="settings-save" type="submit">Lưu cài đặt</button></div>
+</form></dialog>
+</body></html>
