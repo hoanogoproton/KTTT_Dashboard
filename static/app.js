@@ -12,8 +12,11 @@ async function api(url, options={}) {
   const data=await res.json();if(!res.ok)throw Error(data.error||`HTTP ${res.status}`);return data;
 }
 function badge(status) {
-  const cls=status==="Đã xác nhận"?"confirmed":status==="Không phải vi phạm"?"rejected":"pending";
+  const cls=status==="Đã xác nhận"?"confirmed":status==="Không phải vi phạm"?"rejected":status==="Không áp dụng"?"neutral":"pending";
   return el("span",status,"badge "+cls);
+}
+function resultBadge(result) {
+  return el("span",result||"—","badge "+(result==="OK"?"confirmed":result==="NG"?"rejected":"neutral"));
 }
 function formatDate(text){return text.replace("T"," ").slice(0,19);}
 function fillSelect(name, values) {
@@ -44,6 +47,7 @@ async function refresh() {
     const [data,stats]=await Promise.all([api("/api/events?"+params),api("/api/stats?"+query)]);
     total=data.total;
     if(page>1 && (page-1)*limit>=total){page=Math.max(1,Math.ceil(total/limit));busy=false;return refresh();}
+    $("#ok-count").textContent=stats.ok;$("#ng-count").textContent=stats.ng;
     $("#total").textContent=stats.total;$("#pending").textContent=stats.pending;
     $("#video-count").textContent=stats.with_video;$("#missing-count").textContent=stats.without_video;
     $("#sync").textContent=`Quét gần nhất: ${stats.last_scan?formatDate(stats.last_scan):"chưa thành công"} · Chu kỳ ${stats.scan_seconds}s · Màn hình cập nhật 5s`;
@@ -56,14 +60,16 @@ async function refresh() {
     for(const i of data.items){
       const tr=el("tr");tr.tabIndex=0;tr.setAttribute("aria-label",`Xem ${i.camera} ${formatDate(i.occurred_at)}`);
       for(const v of [formatDate(i.occurred_at),i.camera,i.violation])tr.append(el("td",v));
+      const result=el("td");result.append(resultBadge(i.process_status));tr.append(result);
+      const reason=el("td",i.reason||"—","reason-cell");reason.title=i.reason||"";tr.append(reason);
       const state=el("td");state.append(badge(i.status));tr.append(state);
       tr.append(el("td",`${i.has_video?"▶ Video":"Không có video"}${i.has_image?" · Ảnh":""}`));
-      tr.append(el("td",!i.present?"Nguồn đã mất":i.source==="excel"?"Excel":i.source==="media_ambiguous"?"Media · Không thể ghép":"Chỉ media"));
+      tr.append(el("td",!i.present?"Nguồn đã mất":i.source==="csv"?"CSV":i.source==="excel"?"Excel":i.source==="media_ambiguous"?"Media · Không thể ghép":"Chỉ media"));
       tr.addEventListener("click",()=>openDetail(i.id));
       tr.addEventListener("keydown",e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();openDetail(i.id);}});
       tbody.append(tr);
     }
-    if(!data.items.length){const tr=el("tr"),td=el("td","Không có bản ghi phù hợp.");td.colSpan=6;tr.append(td);tbody.append(tr);}
+    if(!data.items.length){const tr=el("tr"),td=el("td","Không có bản ghi phù hợp.");td.colSpan=8;tr.append(td);tbody.append(tr);}
     $("#page-info").textContent=`Trang ${page}/${Math.max(1,Math.ceil(total/limit))} · ${total} bản ghi`;
     $("#prev").disabled=page<=1;$("#next").disabled=page*limit>=total;
     $("#export").href="/api/export?"+query;
@@ -79,7 +85,7 @@ async function openDetail(id) {
     $("#detail-title").textContent=`${i.camera} · ${formatDate(i.occurred_at)}`;
     const grid=el("div",undefined,"detail-grid"),left=el("div"),right=el("div");
     if(!i.media.length)left.append(el("p","Chưa có ảnh/video gắn với bản ghi này. File có thể chưa được tạo, đã bị xóa hoặc không thể ghép duy nhất.","notice"));
-    if(i.source==="media_ambiguous")left.append(el("p","Có nhiều dòng Excel hoặc nhiều bộ media cùng camera/thời gian. Không tự gán bằng chứng cho một dòng cụ thể.","notice"));
+    if(i.source==="media_ambiguous")left.append(el("p","Có nhiều dòng lịch sử hoặc nhiều bộ media cùng camera/thời gian. Không tự gán bằng chứng cho một dòng cụ thể.","notice"));
     if(!i.present)left.append(el("p","Nguồn không còn trong thư mục. Lịch sử đã được giữ lại trong dashboard.","notice"));
     for(const m of i.media){
       const block=el("div",undefined,"media-block");
@@ -133,11 +139,12 @@ async function openDetail(id) {
     const kv=el("dl",undefined,"kv");
     const pairs=[["Mã dashboard",i.id],["UUID sự kiện",i.event_uuid||"Không có/không ghép được"],
       ["Camera",i.camera],["Thời gian",formatDate(i.occurred_at)],["Loại vi phạm",i.violation],
-      ["Trạng thái Excel",i.source_status],["File nguồn",i.source_file||"Chỉ có media"],
-      ["Sheet / dòng",i.source_sheet?`${i.source_sheet} / ${i.source_row}`:"—"]];
+      ["Kết quả quy trình",i.process_status||"—"],["Nguyên nhân",i.reason||"—"],
+      ["Mã chu trình",i.cycle_uuid||"—"],["Trạng thái xác minh nguồn",i.source_status],["File nguồn",i.source_file||"Chỉ có media"],
+      ["Sheet / dòng",i.source_sheet?`${i.source_sheet} / ${i.source_row}`:i.source_row?`CSV / ${i.source_row}`:"—"]];
     for(const [k,v]of pairs)kv.append(el("dt",k),el("dd",v));right.append(kv);
     const review=el("form",undefined,"review"),label=el("label","Trạng thái xác minh"),select=el("select");
-    for(const status of ["Chờ xác minh","Đã xác nhận","Không phải vi phạm"])select.add(new Option(status,status));
+    for(const status of ["Chờ xác minh","Đã xác nhận","Không phải vi phạm","Không áp dụng"])select.add(new Option(status,status));
     if(![...select.options].some(o=>o.value===i.status))select.add(new Option(i.status,i.status));
     select.value=i.status;label.append(select);
     const noteLabel=el("label","Ghi chú"),note=el("textarea");note.value=i.note;note.maxLength=5000;noteLabel.append(note);
@@ -149,7 +156,7 @@ async function openDetail(id) {
       try{
         const updated=await api("/api/events/"+id,{method:"PATCH",headers:{"Content-Type":"application/json"},
           body:JSON.stringify({status:select.value,note:note.value,version:activeVersion})});
-        activeVersion=updated.updated_at;message.textContent="Đã lưu. File Excel nguồn không bị thay đổi.";
+        activeVersion=updated.updated_at;message.textContent="Đã lưu. File CSV/Excel nguồn không bị thay đổi.";
         drawAudit(updated.audit,audit);refresh();
       }catch(err){message.textContent=err.message;}finally{save.disabled=false;}
     });

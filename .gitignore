@@ -5,3 +5,4 @@ data/
 .env
 dist/
 sample_output/
+sample_output_csv/

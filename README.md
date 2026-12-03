@@ -1,4 +1,28 @@
-Dashboard web đọc lịch sử vi phạm, ảnh và video trong thư mục nguồn; có thể đổi cấu hình ngay trên giao diện.
+Dashboard web đọc lịch sử kiểm tra quy trình, ảnh và video trong thư mục nguồn; có thể đổi cấu hình ngay trên giao diện.
+
+**Bản cập nhật output CSV:** hỗ trợ trực tiếp mẫu `output.zip` đã cung cấp:
+5 sự kiện, 4 NG và 1 OK; 4 sự kiện có ảnh/video, sự kiện 08:30:51 thiếu media.
+Giữ tương thích với output Excel cũ. Không cần chuyển CSV sang Excel.
+
+### Bắt đầu nhanh với output mới
+
+1. Giải nén gói dashboard này.
+2. Chạy `dashboard/run.bat` trên Windows, mở `http://localhost:8989`.
+3. Đăng nhập bằng mật khẩu đã lưu (cài mới mặc định `1234`).
+4. Mở **Cài đặt**, chọn thư mục `output` đã giải nén, ví dụ `D:\\output`.
+   Chọn chính thư mục chứa `lich_su_2026-12-03.csv` và `2026-12`, không chọn `2026-12/03`.
+5. Nhập mật khẩu dashboard hiện tại và lưu. Hoặc nếu đã chọn đúng nguồn, bấm **Quét ngay**.
+
+Gói có `sample_output_csv/` chứa dữ liệu mới được cung cấp, để thử mà không dùng chia sẻ mạng.
+Chọn đường dẫn tuyệt đối tới thư mục này trong Cài đặt.
+`sample_output/` tiếp tục chứa dữ liệu Excel cũ để kiểm thử tương thích.
+
+**Nâng cấp:** dừng dashboard và sao lưu `data/`; thay mã ứng dụng, giữ nguyên toàn bộ `data/`
+(đặc biệt `.session_key`, `settings.sqlite3` và các DB sự kiện).
+Cột mới được thêm tự động vào SQLite, không xóa xác minh/ghi chú/audit cũ.
+Nếu dashboard cũ từng đọc nhầm output phẳng thành camera `2026-12` hoặc sự kiện chỉ-media,
+bản cập nhật không tự xóa/gộp lịch sử đó vì chưa có đủ định danh để chuyển xác minh an toàn.
+Dữ liệu đúng từ CSV sẽ được bổ sung; cần kiểm tra lịch sử cũ trước khi quyết định xử lý.
 
 ## 1. Cấu hình mặc định theo yêu cầu
 
@@ -136,21 +160,78 @@ Compose mặc định có thể dùng `sample_output` để thử, nhưng muốn
 
 ## 6. Các chức năng được giữ lại
 
-- Thống kê, biểu đồ theo ngày/camera; lọc ngày, camera, loại vi phạm, trạng thái và tìm kiếm.
+- Thống kê tổng, OK, NG, chờ xác minh và số sự kiện có/thiếu video.
+- Biểu đồ theo ngày/camera; lọc ngày, camera, loại kiểm tra/vi phạm, OK/NG, trạng thái xác minh.
+- Tìm kiếm nguyên nhân, mã sự kiện, mã chu trình, camera, loại và ghi chú.
+- Hiển thị nguyên nhân trên danh sách; chi tiết có kết quả quy trình, mã sự kiện và mã chu trình.
+- Phân biệt kết quả quy trình `OK/NG` và trạng thái xác minh; hỗ trợ `Không áp dụng` cho sự kiện OK.
 - Danh sách phân trang; bấm dòng để xem ảnh/video, tải file bằng chứng.
 - Lưu xác minh, ghi chú và lịch sử thao tác riêng trong SQLite.
 - Chống ghi đè xác minh khi hai máy cùng sửa; CSRF và giới hạn thử đăng nhập.
 - Xuất `.xlsx` theo bộ lọc.
 - Tự quét mỗi 5 giây và nút **Quét ngay**.
-- Tạm dùng dữ liệu đã đọc nếu Excel đang được ghi.
-- Giữ lịch sử nếu workbook/media bị xóa sau lần quét thành công.
+- Tạm dùng dữ liệu đã đọc trong tiến trình hiện tại nếu CSV/Excel đang được ghi hoặc lỗi định dạng.
+- Giữ lịch sử nếu CSV/workbook/media bị xóa sau lần quét thành công.
 - Video HTTP Range để tua; tùy chọn tạo bản H.264 bằng FFmpeg, không sửa video gốc.
-- Excel/media/registry nguồn chỉ được đọc; không ghi ngược vào chia sẻ mạng.
+- CSV/Excel/media/registry nguồn chỉ được đọc; không ghi ngược vào chia sẻ mạng.
 
 Dữ liệu mẫu được giữ trong `sample_output/` để kiểm thử.
 Gói này không kèm SQLite, khóa phiên hoặc cache từ phiên chạy cũ.
 
 ## 7. Cấu trúc nguồn được hỗ trợ
+
+### Output CSV mới (mẫu người dùng cung cấp)
+
+```text
+output/
+├── lich_su_2026-12-03.csv
+└── 2026-12/
+    └── 03/
+        ├── evt1_571afc3e_20261203_085448_e572e871.jpg
+        └── evt1_571afc3e_20261203_085448_e572e871.mp4
+```
+
+CSV dùng UTF-8, chấp nhận BOM, phân cách bằng dấu phẩy. Ngày lấy từ tên
+`lich_su_YYYY-MM-DD.csv`; giờ hỗ trợ `HH:MM:SS` hoặc `HH:MM`.
+
+| Cột CSV | Ý nghĩa trên dashboard |
+|---|---|
+| Thời gian | Thời điểm sự kiện, ghép với ngày từ tên file |
+| Camera | Camera trực tiếp từ dữ liệu, không lấy tên thư mục `2026-12` |
+| Loại vi phạm | Loại kiểm tra/vi phạm |
+| Trạng thái | Kết quả quy trình OK/NG, tách khỏi trạng thái xác minh |
+| Nguyên nhân | Nội dung đầy đủ trong chi tiết, danh sách và xuất Excel |
+| Trạng thái xác minh | Trạng thái nguồn; xác minh trên dashboard lưu riêng |
+| Mã sự kiện | UUID đầy đủ của sự kiện, ưu tiên để định danh ổn định |
+| Mã chu trình | UUID chu trình, hiển thị/xuất/tìm kiếm |
+| Ảnh | Đường dẫn tương đối đến ảnh |
+| Video | Đường dẫn tương đối đến video |
+
+4 cột bắt buộc: `Thời gian`, `Camera`, `Loại vi phạm`, `Trạng thái xác minh`.
+Các cột mới được đọc khi có mặt. Cột xác minh để trống sẽ mặc định `Không áp dụng`
+nếu kết quả là `OK`, còn lại là `Chờ xác minh`.
+
+**Ghép bằng chứng:**
+- Ưu tiên đúng đường dẫn `Ảnh`/`Video` trong CSV; không suy luận UUID từ tên media.
+  Ví dụ mã sự kiện `9560dfc79cbd4be385d339bd3afb9829` gắn với media kết thúc `e572e871`.
+- Đường dẫn tương đối được giải từ thư mục chứa CSV; nếu file không tồn tại tại đó,
+  kiểm tra đường dẫn tương đối từ gốc nguồn. Hỗ trợ `/` và `\` trong đường dẫn.
+- Không chấp nhận đường dẫn tuyệt đối, `..` hoặc symlink ra ngoài nguồn.
+- Media đã được CSV tham chiếu không tạo thêm sự kiện chỉ-media.
+- Đường dẫn media thiếu file vẫn được giữ; giao diện báo file không còn tồn tại.
+  File xuất hiện hoặc bị xóa sau đó sẽ được cập nhật, không cần sửa CSV.
+- Không có registry cũng đọc được đầy đủ mã sự kiện và mã chu trình.
+- Nếu cùng thời gian nhưng có đường dẫn riêng, các sự kiện vẫn ghép đúng bằng chứng.
+- Chỉ khi không có đường dẫn, thử ghép duy nhất theo đúng camera/thời gian tới giây.
+  Không đoán theo thời gian gần nhất.
+
+Mã dashboard của CSV dựa vào camera + mã sự kiện khi có UUID.
+Đảo thứ tự dòng/đổi nguyên nhân không làm mất xác minh.
+Đổi mã sự kiện hoặc camera sẽ tạo định danh khác. Khi không có mã sự kiện, dùng
+file/camera/thời gian/loại/thứ tự dòng trùng làm định danh dự phòng.
+Mã sự kiện trùng trong cùng camera ở một file được báo lỗi, không gán tùy tiện.
+
+### Output Excel cũ
 
 ```text
 thu_muc_nguon/
@@ -163,18 +244,18 @@ thu_muc_nguon/
 ```
 
 Excel phải có 4 cột: `Thời gian`, `Camera`, `Loại vi phạm`, `Trạng thái xác minh`.
-Ngày lấy từ tên workbook. Media tìm đệ quy; tên camera lấy từ thư mục cấp đầu tiên dưới nguồn.
-Chỉ ghép khi đúng camera và thời gian đến giây, có duy nhất một dòng Excel và một bộ media.
-Không tự ghép theo thời gian gần nhất hoặc đoán khi có nhiều dòng trùng thời gian.
-Không có ảnh/video thì dashboard không thể khôi phục bằng chứng.
+Ngày lấy từ tên workbook. Media tìm đệ quy; tên camera lấy từ thư mục camera
+cấp đầu tiên dưới nguồn. Chỉ ghép khi đúng camera và thời gian đến giây, có duy nhất
+một dòng Excel và một bộ media. Không tự ghép khi có nhiều dòng trùng thời gian.
+Mã sự kiện Excel cũ vẫn dựa vào file/sheet/camera/thời gian/loại/thứ tự dòng trùng.
 
-Mã sự kiện hiện dựa trên file/sheet/camera/thời gian/loại/thứ tự dòng trùng.
-Đổi tên/di chuyển file hoặc sửa trường định danh có thể tạo bản ghi mới.
-Nên bổ sung UUID và đường dẫn media vào dữ liệu nguồn khi có thể.
+Cả hai định dạng có thể được đọc đệ quy từ cùng gốc nguồn.
+Nếu cùng một sự kiện được xuất đồng thời thành cả CSV và Excel, dashboard không tự
+gộp hai bản ghi; nên chọn nguồn không chứa bản log trùng lặp.
 
-Đường dẫn mặc định đã đổi theo yêu cầu; cấu trúc thật trong chia sẻ `ttd3` chưa được kiểm tra từ môi trường tạo gói.
-Hãy trỏ vào thư mục gốc chứa các thư mục camera, không trỏ nhầm vào một thư mục camera con,
-trừ khi nguồn thực tế có cấu trúc tương ứng.
+**Xuất dữ liệu:** vẫn dùng `.xlsx`, bổ sung `Trạng thái (OK/NG)`, `Nguyên nhân`,
+`Mã chu trình`; file nguồn được ghi nhãn chung `File nguồn`.
+CSV/Excel gốc không bị chỉnh sửa.
 
 ## 8. Lưu trữ, nâng cấp và sao lưu
 
@@ -223,14 +304,16 @@ python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-14 kiểm thử backend đã chạy thành công trong môi trường tạo gói:
-- 6 kiểm thử chức năng cũ: dữ liệu mẫu, xác minh/audit, HTTP Range/CSRF,
-  lọc/xuất Excel/giữ lịch sử, xử lý thời gian trùng và chuyển H.264.
-- 8 kiểm thử mới: mặc định và không lộ mật khẩu; CSRF/mật khẩu hiện tại;
-  đổi mật khẩu/lưu qua khởi động lại/thu hồi phiên khác; tách lịch sử từng nguồn;
-  đường dẫn sai không được lưu/tạo; mất nguồn vẫn giữ dữ liệu;
-  mã hóa và truyền thông tin mạng tới connector (mock); xác thực đầu vào và thành phần giao diện.
+31 kiểm thử backend đã chạy thành công trong môi trường tạo gói:
+- 14 kiểm thử cũ: Excel, xác minh/audit, Range/CSRF, xuất dữ liệu, giữ lịch sử,
+  thời gian trùng, H.264, cài đặt/mật khẩu/mã hóa/chuyển nguồn.
+- 17 trường hợp CSV mới: số liệu mẫu; ghép đường dẫn khác UUID; lọc OK/NG/nguyên nhân/chu trình;
+  xuất Excel; xác minh qua quét lại/đảo dòng/khởi động lại; media xuất hiện/mất;
+  giữ lịch sử khi CSV bị xóa; CSV lỗi/ghi dở; chặn 4 kiểu đường dẫn không an toàn;
+  trùng thời gian có đường dẫn riêng; CSV trong thư mục camera và đường dẫn Windows;
+  trạng thái Không áp dụng; quyền truy cập/Range/nguồn chỉ đọc; migration DB;
+  CSV bị xóa đồng thời mất một ảnh.
 
 **Chưa kiểm thử kết nối SMB thật tới `172.17.108.135`, Windows API trên máy của bạn,
-giao diện trong trình duyệt, firewall, service hoặc Docker trong hạ tầng thực tế.**
+giao diện chạy trong trình duyệt, firewall, service hoặc Docker trong hạ tầng thực tế.**
 Kiểm thử connector mạng dùng mock, không chứng minh tài khoản/mật khẩu đã truy cập được máy chủ.

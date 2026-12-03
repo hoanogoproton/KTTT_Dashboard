@@ -1,4 +1,0 @@
-..............                                                           [100%]
-14 passed in 7.55s
-
-Windows SMB/LAN/browser/Docker integration not tested. Network connector credentials tested using mocks.

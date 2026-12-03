@@ -1,5 +1,5 @@
 """LAN violation dashboard. Source files are read-only; verification is stored in SQLite."""
-import os, re, json, hashlib, sqlite3, threading, time, secrets, logging
+import os, re, json, hashlib, sqlite3, threading, time, secrets, logging, csv, copy
 from pathlib import Path
 from datetime import datetime, date, time as dt_time, timedelta
 from collections import defaultdict, Counter
@@ -10,9 +10,9 @@ import openpyxl
 from settings import Settings, ensure_source
 
 BASE = Path(__file__).resolve().parent
-STATUSES = ["Chờ xác minh", "Đã xác nhận", "Không phải vi phạm"]
+STATUSES = ["Chờ xác minh", "Đã xác nhận", "Không phải vi phạm", "Không áp dụng"]
 MEDIA_RE = re.compile(r"^(?P<prefix>.+)_(?P<stamp>\d{8}_\d{6})_(?P<short>[0-9a-fA-F]{8,32})$")
-DATE_RE = re.compile(r"^lich_su_(\d{4}-\d{2}-\d{2})\.xlsx$", re.I)
+DATE_RE = re.compile(r"^lich_su_(\d{4}-\d{2}-\d{2})\.(?:xlsx|csv)$", re.I)
 
 def connect(path):
     con = sqlite3.connect(str(path), timeout=30)
@@ -46,6 +46,11 @@ class Store:
                 changed_at TEXT NOT NULL, actor TEXT NOT NULL,
                 old_status TEXT, new_status TEXT, old_note TEXT, new_note TEXT);
             """)
+            # Additive migration: preserve existing events, reviews and audit history.
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(events)")}
+            for name in ("process_status", "reason", "cycle_uuid"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE events ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
 
     def scan(self):
         if not self.lock.acquire(blocking=False):
@@ -58,7 +63,9 @@ class Store:
                 raise ValueError("Không truy cập được thư mục nguồn; giữ nguyên lịch sử đã đọc.")
             records = []
             seen_files = set()
-            for path in sorted(self.output.rglob("*.xlsx")):
+            for path in sorted(self.output.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in {".xlsx", ".csv"}:
+                    continue
                 if not path.resolve().is_relative_to(self.output):
                     continue
                 if path.name.startswith("~$"):
@@ -73,16 +80,20 @@ class Store:
                     signature = (stat.st_mtime_ns, stat.st_size)
                     cached = self.cache.get(rel)
                     if cached and cached[0] == signature:
-                        records.extend(cached[1])
+                        records.extend(copy.deepcopy(cached[1]))
                         continue
-                    parsed = self.read_excel(path, match.group(1), rel)
+                    parsed = (self.read_csv(path, match.group(1), rel) if path.suffix.lower() == ".csv"
+                              else self.read_excel(path, match.group(1), rel))
+                    after = path.stat()
+                    if (after.st_mtime_ns, after.st_size) != signature:
+                        raise ValueError("File lịch sử đang thay đổi; sẽ đọc lại ở lần quét tiếp theo.")
                     self.cache[rel] = (signature, parsed)
-                    records.extend(parsed)
+                    records.extend(copy.deepcopy(parsed))
                 except Exception as exc:
                     errors.append(f"{rel}: {type(exc).__name__}: {exc}")
                     # Retain last good data while producer is writing the workbook.
                     if rel in self.cache:
-                        records.extend(self.cache[rel][1])
+                        records.extend(copy.deepcopy(self.cache[rel][1]))
             for removed in set(self.cache) - seen_files:
                 del self.cache[removed]
 
@@ -95,6 +106,21 @@ class Store:
                         registry = raw
                 except Exception as exc:
                     errors.append(f"excel_log_registry.json: {exc}")
+
+            claimed = set()
+            cameras_by_time = defaultdict(set)
+            for rec in records:
+                cameras_by_time[rec["occurred_at"]].add(rec["camera"])
+                rec["media"] = [self.media_info(m["path"]) for m in rec.get("media", [])]
+                claimed.update(m["path"] for m in rec["media"])
+            with connect(self.database) as old_db:
+                historical_rows = [dict(r) for r in old_db.execute(
+                    "SELECT * FROM events WHERE source IN ('excel','excel_archived','csv','csv_archived')")]
+            historical_by_path = defaultdict(list)
+            for old in historical_rows:
+                if old["source_file"] not in seen_files:
+                    for m in json.loads(old["media_json"]):
+                        historical_by_path[m["path"]].append(old)
 
             groups = {}
             for path in sorted(self.output.rglob("*")):
@@ -110,10 +136,18 @@ class Store:
                     moment = datetime.strptime(match["stamp"], "%Y%m%d_%H%M%S").isoformat()
                 except ValueError:
                     continue
-                parts = path.relative_to(self.output).parts
-                if len(parts) < 2:
+                relative = path.relative_to(self.output).as_posix()
+                if relative in claimed:
                     continue
-                camera = parts[0]
+                parts = path.relative_to(self.output).parts
+                # Flat output/YYYY-MM/DD is not a camera folder.
+                if re.fullmatch(r"\d{4}-\d{2}", parts[0]) or len(parts) == 1:
+                    cameras = cameras_by_time.get(moment, set())
+                    old_matches = historical_by_path.get(relative, [])
+                    camera = (next(iter(cameras)) if len(cameras) == 1 else
+                              old_matches[0]["camera"] if len(old_matches) == 1 else "Không rõ camera")
+                else:
+                    camera = parts[0]
                 group_key = (camera, moment, path.parent.relative_to(self.output).as_posix(), path.stem)
                 g = groups.setdefault(group_key, dict(camera=camera, occurred_at=moment,
                     stem=path.stem, short=match["short"].lower(), files=[]))
@@ -124,8 +158,8 @@ class Store:
 
             by_stamp = defaultdict(list)
             for rec in records:
-                rec["media"] = []
-                rec["event_uuid"] = None
+                rec.setdefault("media", [])
+                rec.setdefault("event_uuid", None)
                 by_stamp[(rec["camera"], rec["occurred_at"])].append(rec)
             media_by_stamp = defaultdict(list)
             for g in groups.values():
@@ -138,14 +172,20 @@ class Store:
                     with connect(self.database) as old_db:
                         old_rows = old_db.execute(
                             "SELECT * FROM events WHERE camera=? AND occurred_at=? "
-                            "AND source IN ('excel','excel_archived')", key).fetchall()
+                            "AND source IN ('excel','excel_archived','csv','csv_archived')", key).fetchall()
                     historical = [r for r in old_rows if r["source_file"] not in seen_files]
                     if len(historical) == 1:
                         old = dict(historical[0])
                         expected = {m["path"] for m in json.loads(old["media_json"])}
                         found = {m["path"] for m in bundles[0]["files"]}
-                        if expected and expected == found:
-                            old.update(source="excel_archived", present=0, media=[], event_uuid=None)
+                        if expected and (expected == found or
+                                         (old["source"].startswith("csv") and found <= expected)):
+                            archived_csv = old["source"].startswith("csv")
+                            old.update(source="csv_archived" if archived_csv else "excel_archived",
+                                       present=0,
+                                       media=[self.media_info(m["path"]) for m in json.loads(old["media_json"])]
+                                             if archived_csv else [],
+                                       event_uuid=old["event_uuid"])
                             records.append(old)
                             candidates = [old]
                 # No nearest-time guessing and no arbitrary assignment of duplicate timestamps.
@@ -155,13 +195,18 @@ class Store:
                              and meta.get("camera") == g["camera"]
                              and meta.get("day") == g["occurred_at"][:10]]
                     uid = uuids[0] if len(uuids) == 1 else None
-                    if len(candidates) == 1 and len(bundles) == 1:
-                        candidates[0]["media"] = g["files"]
-                        candidates[0]["event_uuid"] = uid
+                    if len(candidates) == 1 and len(bundles) == 1 and (
+                            not candidates[0]["media"] or
+                            (candidates[0]["source"] == "csv_archived" and
+                             {m["path"] for m in g["files"]} <=
+                             {m["path"] for m in candidates[0]["media"]})):
+                        if not candidates[0]["media"]:
+                            candidates[0]["media"] = g["files"]
+                        candidates[0]["event_uuid"] = candidates[0].get("event_uuid") or uid
                     else:
                         records.append(dict(id=self.key("media", g["camera"], g["occurred_at"], g["stem"]),
                             camera=g["camera"], occurred_at=g["occurred_at"],
-                            violation="Chưa có dữ liệu Excel", source_status="Chờ xác minh",
+                            violation="Chưa có dữ liệu lịch sử", source_status="Chờ xác minh",
                             source="media_ambiguous" if candidates else "media",
                             source_file=None, source_sheet=None, source_row=None,
                             event_uuid=uid, media=g["files"]))
@@ -171,21 +216,25 @@ class Store:
                 for rec in records:
                     db.execute("""INSERT INTO events
                         (id,camera,occurred_at,violation,source_status,source,source_file,source_sheet,
-                         source_row,event_uuid,media_json,present,first_seen,updated_at)
-                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                         source_row,event_uuid,media_json,present,first_seen,updated_at,process_status,reason,cycle_uuid)
+                         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                          ON CONFLICT(id) DO UPDATE SET camera=excluded.camera,
                          occurred_at=excluded.occurred_at,violation=excluded.violation,
                          source_status=excluded.source_status,source=excluded.source,
                          source_file=excluded.source_file,source_sheet=excluded.source_sheet,
                          source_row=excluded.source_row,event_uuid=excluded.event_uuid,
+                         process_status=excluded.process_status,reason=excluded.reason,cycle_uuid=excluded.cycle_uuid,
                          updated_at=CASE WHEN events.source_status<>excluded.source_status
                          OR events.media_json<>excluded.media_json
                          OR events.violation<>excluded.violation
+                         OR events.process_status<>excluded.process_status
+                         OR events.reason<>excluded.reason OR events.cycle_uuid<>excluded.cycle_uuid
                          THEN excluded.updated_at ELSE events.updated_at END,
                          media_json=excluded.media_json,present=excluded.present""",
                         (rec["id"],rec["camera"],rec["occurred_at"],rec["violation"],rec["source_status"],
                          rec["source"],rec["source_file"],rec["source_sheet"],rec["source_row"],
-                         rec["event_uuid"],json.dumps(rec["media"],ensure_ascii=False),rec.get("present",1),now,now))
+                         rec["event_uuid"],json.dumps(rec["media"],ensure_ascii=False),rec.get("present",1),now,now,
+                         rec.get("process_status",""),rec.get("reason",""),rec.get("cycle_uuid","")))
             self.last_scan = now
             self.errors = errors[:30]
             return True
@@ -199,6 +248,88 @@ class Store:
     @staticmethod
     def key(*values):
         return hashlib.sha256("\x1f".join(map(str, values)).encode()).hexdigest()[:32]
+
+    def media_info(self, relative):
+        path = (self.output / relative).resolve()
+        if not path.is_relative_to(self.output):
+            raise ValueError("Đường dẫn media nằm ngoài thư mục nguồn.")
+        suffix = path.suffix.lower()
+        if suffix not in {".jpg", ".jpeg", ".png", ".mp4", ".webm"}:
+            raise ValueError(f"Định dạng media không được hỗ trợ: {relative}")
+        stat = path.stat() if path.is_file() else None
+        return dict(path=relative, name=Path(relative).name,
+                    kind="video" if suffix in {".mp4", ".webm"} else "image",
+                    bytes=stat.st_size if stat else 0,
+                    modified_at=datetime.fromtimestamp(stat.st_mtime).isoformat() if stat else None)
+
+    def csv_media_path(self, raw, csv_path):
+        text = str(raw or "").strip().replace("\\", "/")
+        if not text:
+            return None
+        # CSV paths are relative to the containing log folder, with root-relative
+        # fallback for logs nested under CAMERA/. Never allow absolute/traversal paths.
+        if text.startswith("/") or re.match(r"^[A-Za-z]:", text) or ".." in text.split("/"):
+            raise ValueError(f"Đường dẫn media không an toàn: {text}")
+        local = (csv_path.parent / text).resolve()
+        root = (self.output / text).resolve()
+        for candidate in (local, root):
+            if not candidate.is_relative_to(self.output):
+                raise ValueError("Đường dẫn media nằm ngoài thư mục nguồn.")
+        chosen = local if local.is_file() or not root.is_file() else root
+        return chosen.relative_to(self.output).as_posix()
+
+    def read_csv(self, path, day, rel):
+        date.fromisoformat(day)
+        result, counts, uuids = [], Counter(), set()
+        needed = ["Thời gian", "Camera", "Loại vi phạm", "Trạng thái xác minh"]
+        with path.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            if not reader.fieldnames:
+                raise ValueError("CSV chưa có tiêu đề.")
+            reader.fieldnames = [h.strip() for h in reader.fieldnames]
+            if len(set(reader.fieldnames)) != len(reader.fieldnames) or not all(h in reader.fieldnames for h in needed):
+                raise ValueError("CSV thiếu cột lịch sử hoặc có tiêu đề trùng.")
+            for num, row in enumerate(reader, 2):
+                if not any(str(v or "").strip() for v in row.values()):
+                    continue
+                if None in row or any(row.get(h) is None for h in reader.fieldnames):
+                    raise ValueError(f"Dòng {num}: số cột CSV không hợp lệ.")
+                def value(name):
+                    return str(row.get(name) or "").strip()
+                try:
+                    text = value("Thời gian")
+                    try:
+                        clock = datetime.strptime(text, "%H:%M:%S").strftime("%H:%M:%S")
+                    except ValueError:
+                        clock = datetime.strptime(text, "%H:%M").strftime("%H:%M:%S")
+                    camera = value("Camera") or (path.parent.name if path.parent != self.output else "Không rõ camera")
+                    violation = value("Loại vi phạm") or "Không rõ"
+                    stamp = f"{day}T{clock}"
+                    uid = value("Mã sự kiện")
+                    bucket = (camera, stamp, violation)
+                    counts[bucket] += 1
+                    if uid:
+                        identity = (camera, uid)
+                        if identity in uuids:
+                            raise ValueError("Mã sự kiện trùng trong cùng camera.")
+                        uuids.add(identity)
+                    media = []
+                    for column in ("Ảnh", "Video"):
+                        relative = self.csv_media_path(value(column), path)
+                        if relative and relative not in {m["path"] for m in media}:
+                            media.append(self.media_info(relative))
+                    result.append(dict(
+                        id=self.key("csv_uuid", camera, uid) if uid else
+                           self.key("csv", rel, *bucket, counts[bucket]),
+                        camera=camera, occurred_at=stamp, violation=violation,
+                        source_status=value("Trạng thái xác minh") or
+                                      ("Không áp dụng" if value("Trạng thái") == "OK" else "Chờ xác minh"),
+                        process_status=value("Trạng thái"), reason=value("Nguyên nhân"),
+                        cycle_uuid=value("Mã chu trình"), event_uuid=uid or None,
+                        source="csv", source_file=rel, source_sheet=None, source_row=num, media=media))
+                except (ValueError, OSError) as exc:
+                    raise ValueError(f"Dòng {num}: {exc}") from exc
+        return result
 
     def read_excel(self, path, day, rel):
         date.fromisoformat(day)
@@ -441,7 +572,7 @@ def create_app(output=None, database=None, password=None, start_scanner=True):
 
     def filters():
         clauses, params = [], []
-        for arg, column in [("camera","camera"),("violation","violation")]:
+        for arg, column in [("camera","camera"),("violation","violation"),("result","process_status")]:
             v = request.args.get(arg)
             if v:
                 clauses.append(f"{column}=?"); params.append(v)
@@ -456,8 +587,8 @@ def create_app(output=None, database=None, password=None, start_scanner=True):
                 clauses.append(f"substr(occurred_at,1,10){operator}?"); params.append(v)
         q = request.args.get("q", "").strip()[:200]
         if q:
-            clauses.append("(camera LIKE ? OR violation LIKE ? OR note LIKE ? OR event_uuid LIKE ?)")
-            params.extend([f"%{q}%"]*4)
+            clauses.append("(camera LIKE ? OR violation LIKE ? OR note LIKE ? OR event_uuid LIKE ? OR reason LIKE ? OR cycle_uuid LIKE ?)")
+            params.extend([f"%{q}%"]*6)
         if request.args.get("present") == "1": clauses.append("present=1")
         return (" WHERE "+" AND ".join(clauses) if clauses else ""), params
 
@@ -491,7 +622,10 @@ def create_app(output=None, database=None, password=None, start_scanner=True):
         by_camera = Counter(i["camera"] for i in items)
         return jsonify(total=len(items), with_video=sum(i["has_video"] for i in items),
             without_video=sum(not i["has_video"] for i in items),
-            pending=by_status["Chờ xác minh"], by_status=by_status, by_camera=by_camera,
+            pending=by_status["Chờ xác minh"], ok=sum(i["process_status"]=="OK" for i in items),
+            ng=sum(i["process_status"]=="NG" for i in items),
+            by_result=Counter(i["process_status"] or "Không rõ" for i in items),
+            by_status=by_status, by_camera=by_camera,
             daily=[dict(day=k,count=v) for k,v in sorted(daily.items())],
             cameras=cameras, violations=violations, statuses=sorted(set(STATUSES+statuses)),
             last_scan=store.last_scan, errors=store.errors, output_dir=settings.value["output_dir"],
@@ -634,7 +768,7 @@ def create_app(output=None, database=None, password=None, start_scanner=True):
         fmt = book.add_format({"bold":True,"bg_color":"#DBEAFE"})
         cols = ["Mã dashboard","Thời gian","Camera","Loại vi phạm","Trạng thái nguồn",
                 "Trạng thái xác minh","Ghi chú","Có video","Có ảnh","Nguồn còn tồn tại",
-                "File Excel","Sheet","Dòng","UUID","Media"]
+                "File nguồn","Sheet","Dòng","Mã sự kiện","Media","Trạng thái (OK/NG)","Nguyên nhân","Mã chu trình"]
         sheet.write_row(0,0,cols,fmt)
         for index, row in enumerate(rows,1):
             i = serialize(row,store.output)
@@ -642,10 +776,13 @@ def create_app(output=None, database=None, password=None, start_scanner=True):
                 i["source_status"],i["status"],i["note"],"Có" if i["has_video"] else "Không",
                 "Có" if i["has_image"] else "Không","Có" if i["present"] else "Không",
                 i["source_file"] or "",i["source_sheet"] or "",i["source_row"] or "",
-                i["event_uuid"] or "", "\n".join(m["path"] for m in i["media"])])
+                i["event_uuid"] or "", "\n".join(m["path"] for m in i["media"]),
+                i["process_status"],i["reason"],i["cycle_uuid"]])
         sheet.freeze_panes(1,0); sheet.autofilter(0,0,len(rows),len(cols)-1)
         sheet.set_column(0,0,34); sheet.set_column(1,1,22); sheet.set_column(2,5,24)
-        sheet.set_column(6,6,45); sheet.set_column(7,14,28)
+        sheet.set_column(6,6,45); sheet.set_column(7,15,28)
+        sheet.set_column(16,16,80,book.add_format({"text_wrap":True}))
+        sheet.set_column(17,17,36)
         book.close(); stream.seek(0)
         return send_file(stream,as_attachment=True,download_name="lich_su_vi_pham.xlsx",
                          mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
